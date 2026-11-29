@@ -22,7 +22,7 @@ static const char *cg="/sys/fs/cgroup/jev", *protected, *config_file, *weights, 
 static struct sockaddr_un control={.sun_family=AF_UNIX,.sun_path="/run/jev/warden.sock"};
 static volatile sig_atomic_t stopping;
 static int mode=4, approved_port=19998;
-static bool csv, json_stream, instrument_noop;
+static bool csv, json_stream, instrument_noop, cgroup_taint;
 static void stop(int sig) {(void)sig; stopping=1;}
 static int pack(const char *path, void *dst, size_t size) {
     FILE *f=fopen(path,"rb");
@@ -60,7 +60,9 @@ static int register_policy(struct jev *s) {
     __u64 id=st.st_ino;
     unsigned char yes=1;
     struct dst_key dst={.family=AF_INET,.port=approved_port,.addr={127,0,0,1}};
+    struct jev_cgroup_state empty_cgs={};
     if (bpf_map_update_elem(bpf_map__fd(s->maps.monitored_cgroups_map),&id,&yes,BPF_ANY) ||
+        bpf_map_update_elem(bpf_map__fd(s->maps.cgroup_state_map),&id,&empty_cgs,BPF_ANY) ||
         bpf_map_update_elem(bpf_map__fd(s->maps.allowlist_dst_map),&dst,&yes,BPF_ANY) ||
         (protected && obj(bpf_map__fd(s->maps.protected_objects_map),protected,85)) ||
         (config_file && obj(bpf_map__fd(s->maps.protected_objects_map),config_file,40))) return -1;
@@ -101,7 +103,7 @@ static int event(void *ctx,void *data,size_t size) {
     struct jev_ring_event *e=data;
     const char *actions[]={"ALLOW","DENY -EPERM","ABSTAIN_DENY -EPERM"};
     if (json_stream) {
-        const char *type=e->event_type==128 ? "task_alloc" : e->event_type==127 ? "connect" :
+        const char *type=e->event_type==129 ? "sendmsg" : e->event_type==128 ? "task_alloc" : e->event_type==127 ? "connect" :
                          e->event_type==64 ? "file_open" : "bprm_exec";
         printf("{\"type\":\"%s\",\"pid\":%u,\"ppid\":%u,\"comm\":",type,e->pid,e->ppid);
         json_string(e->comm,sizeof(e->comm));
@@ -157,6 +159,7 @@ int main(int argc,char **argv) {
     }
     for (int i=1;i<argc;i++) {
         if (!strcmp(argv[i],"--instrument-noop")) {instrument_noop=true;continue;}
+        if (!strcmp(argv[i],"--cgroup-taint")) {cgroup_taint=true;continue;}
         if (!strcmp(argv[i],"--json")) {json_stream=true;setvbuf(stdout,NULL,_IOLBF,0);continue;}
         if (!strcmp(argv[i],"--csv")) {csv=true;continue;}
         if (i+1>=argc) return 2;
@@ -215,13 +218,14 @@ int main(int argc,char **argv) {
     s->bss->stream_details=json_stream;
     s->bss->mode=mode;
     s->bss->instrument_noop=instrument_noop;
+    s->bss->cgroup_taint_mode=cgroup_taint;
     if (mkdir("/run/jev",0700) && errno!=EEXIST) return 1;
     int server=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK,0);
     if (bind(server,(void *)&control,sizeof(control)) || listen(server,4)) {perror("control");return 1;}
     struct ring_buffer *rb=ring_buffer__new(bpf_map__fd(s->maps.events_rb),event,NULL,NULL);
     if (!rb || jev__attach(s)) {unlink(control.sun_path);return 1;}
     if (!csv && !json_stream) puts("   PID  COMMAND           TYPE   EXF EVA BEN UNC      HOOK TIME   VERDICT");
-    fprintf(stderr,"READY mode=%d\n",mode);
+    fprintf(stderr,"READY mode=%d cgroup_taint=%d\n",mode,cgroup_taint);
     while (!stopping) {
         int rc=ring_buffer__poll(rb,25);
         if (rc<0 && rc!=-EINTR) {err=1;break;}

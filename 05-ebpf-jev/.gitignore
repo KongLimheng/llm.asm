@@ -20,3 +20,4 @@ testbed/config
 __pycache__/
 *.pyc
 .env
+demo/pi-arena/agent-dir/auth.json
